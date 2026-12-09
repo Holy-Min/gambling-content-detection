@@ -1,3 +1,4 @@
+import asyncio
 from pathlib import Path
 
 from crawler.explore import run_explore, select_candidates
@@ -133,3 +134,48 @@ async def test_run_explore_excludes_normal_titles_from_keywords(site, tmp_path):
     assert res.precaptured == 1 and res.precaptured_normal == 1
     assert "normal_track" in res.review_rows[0].signals
     assert res.keywords_added == [] and read_keywords(sd / "keywords_auto.txt") == []   # 같은 페이지가 도박 출처면 "도박 사이트" 가 들어간다
+
+
+def _record_then_hang(recorded_domains):
+    """precapture 대역: 일부 도메인만 review 저장소에 기록한 뒤 끝나지 않는다(멈춘 run_capture 흉내)."""
+    async def fake(settings, seeds, store, budget_sec=None):
+        from crawler import capture as cap
+        from crawler.config import CANDIDATE_LABEL
+        for s in seeds:
+            d = cap.registrable_domain(s.url)
+            if d in recorded_domains:
+                m = cap._empty_meta(label=CANDIDATE_LABEL, seed_source=s.source, url=s.url, domain=d, store=store, idx=0, settings=settings)
+                m["status"] = "ok"; m["title"] = "t"
+                store.record(m)
+        await asyncio.Event().wait()
+    return fake
+
+
+async def test_run_explore_cancelled_capture_still_writes_review_and_reraises(tmp_path, monkeypatch):
+    from crawler import explore
+    from crawler.explore import ExploreResult
+    monkeypatch.setattr(explore, "precapture", _record_then_hang({"done.example"}))
+    settings = fast_settings(tmp_path)
+    sd = make_seeds(tmp_path, [cand("http://done.example/"), cand("http://none.example/")])
+    out = tmp_path / "out" / "c"
+    res = ExploreResult()
+    try:
+        await asyncio.wait_for(run_explore(settings, seeds_dir=sd, out_dir=out, today="2026-12-09", result=res), timeout=0.3)
+        raised = False
+    except asyncio.TimeoutError:
+        raised = True   # 취소가 삼켜지지 않고 wait_for 까지 전달된다
+    assert raised and res.timed_out is True
+    assert res.precaptured == 1 and [r.domain for r in res.review_rows] == ["done.example"]
+    assert (out / "review.csv").read_text(encoding="utf-8").count("\n") == 2
+    notes = {r["url"]: r["note"] for r in read_rows(sd / "candidates.csv")}
+    assert notes == {"http://done.example/": "review: 2026-12-09", "http://none.example/": "unverified"}
+
+
+async def test_run_explore_capture_exception_still_finishes_post_steps(tmp_path, monkeypatch):
+    from crawler import explore
+    async def boom(settings, seeds, store, budget_sec=None):
+        raise RuntimeError("capture broke")
+    monkeypatch.setattr(explore, "precapture", boom)
+    sd = make_seeds(tmp_path, [cand("http://a.example/")])
+    res = await run_explore(fast_settings(tmp_path), seeds_dir=sd, out_dir=tmp_path / "out" / "e", today="2026-12-09")
+    assert res.timed_out is True and "capture broke" in res.capture_error and (tmp_path / "out" / "e" / "review.csv").exists()

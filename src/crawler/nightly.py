@@ -293,12 +293,19 @@ class Runner:
         return {"communities": len(read_seeds(self.seeds_dir / "community_lists.csv")), "candidates_added": tally.added,
                 "pages": tally.pages, "timed_out": tally.timed_out}
 
+    def _explore_counts(self, res: ExploreResult) -> dict:
+        counts = {"precaptured": res.precaptured, "precaptured_normal": res.precaptured_normal, "auto_communities": res.auto_communities, "keywords_added": res.keywords_added,
+                  "keywords_retired": res.keywords_retired, "timed_out": res.timed_out,
+                  **{k: res.capture_summary.get(k, 0) for k in ("ok", "duplicate", "blocked_kr", "challenge", "error")}}
+        if res.capture_error:
+            counts["capture_error"] = res.capture_error
+        return counts
+
     async def stage_explore(self, budget: float) -> dict:
-        res = await run_explore(self.settings, seeds_dir=self.seeds_dir, out_dir=self.out_dir, today=self.today, budget_sec=max(1.0, budget - 60))
-        self.explore_result = res
-        return {"precaptured": res.precaptured, "precaptured_normal": res.precaptured_normal, "auto_communities": res.auto_communities, "keywords_added": res.keywords_added,
-                "keywords_retired": res.keywords_retired, "timed_out": res.timed_out,
-                **{k: res.capture_summary.get(k, 0) for k in ("ok", "duplicate", "blocked_kr", "challenge", "error")}}
+        res = ExploreResult()
+        self.explore_result = res   # 단계가 취소돼 반환값이 없어도 run_stage 가 이 객체로 결과를 남긴다
+        await run_explore(self.settings, seeds_dir=self.seeds_dir, out_dir=self.out_dir, today=self.today, budget_sec=max(1.0, budget - 60), result=res)
+        return self._explore_counts(res)
 
     async def stage_capture(self, budget: float) -> dict:
         deadline = time.monotonic() + budget
@@ -337,7 +344,8 @@ class Runner:
             counts = await asyncio.wait_for(self.stages[name](budget), timeout=budget + self.grace_sec)
             return StageResult(name, PARTIAL if counts.get("timed_out") else OK, time.monotonic() - t0, counts, None)
         except asyncio.TimeoutError:
-            return StageResult(name, PARTIAL, time.monotonic() - t0, {}, f"예산 {budget / 60:.1f}분 초과")
+            counts = self._explore_counts(self.explore_result) if name == "explore" and self.explore_result is not None else {}
+            return StageResult(name, PARTIAL, time.monotonic() - t0, counts, f"예산 {budget / 60:.1f}분 초과")
         except Exception as e:   # 단계 격리: 어떤 예외도 다음 단계로 넘어간다
             return StageResult(name, FAILED, time.monotonic() - t0, {}, f"{type(e).__name__}: {e}\n{traceback.format_exc()[-1500:]}")
 

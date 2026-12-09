@@ -249,3 +249,24 @@ def test_build_report_marks_normal_timed_out():
     rep = build_report(today="2026-11-11", results=results, daily=daily, review_rows=[], thumbs={}, explore=None, stale_reviews=0, pruned=[], exit_code=0)
     line = next(l for l in rep.splitlines() if l.startswith("- 정상 쪽:"))
     assert "마감으로 중단" in line
+
+
+async def test_runner_explore_cancelled_by_budget_keeps_review_table(tmp_path, monkeypatch):
+    from crawler import explore
+    from crawler.seeds import write_rows
+    from tests.test_explore import _record_then_hang
+    monkeypatch.setattr(explore, "precapture", _record_then_hang({"done.example"}))
+    sd = tmp_path / "seeds"; sd.mkdir()
+    write_rows(sd / "candidates.csv", [{"url": "http://done.example/", "source": "search:a", "added_at": "2026-12-08", "note": "unverified"}])
+    for f, c in (("keywords.txt", "토토\n"), ("blocklist.txt", ""), ("community_lists.csv", "url,source,added_at,note\n")):
+        (sd / f).write_text(c, encoding="utf-8")
+    settings = tiny_settings(tmp_path)
+    r = Runner(settings, seeds_dir=sd, out_base=tmp_path / "out", today="2026-12-09", grace_sec=0.1)
+    r.stages = {"search": ok_stage, "community": ok_stage, "explore": r.stage_explore, "capture": ok_stage}
+    assert await r.run() == 1
+    ex = next(x for x in r.results if x.name == "explore")
+    assert ex.status == "partial" and ex.counts["precaptured"] == 1 and ex.counts["timed_out"] is True
+    assert r.explore_result is not None and len(r.explore_result.review_rows) == 1
+    out = tmp_path / "out" / "2026-12-09"
+    assert json.loads((out / "summary.json").read_text(encoding="utf-8"))["review_pending"] == 1
+    assert "done.example" in (out / "report.md").read_text(encoding="utf-8")

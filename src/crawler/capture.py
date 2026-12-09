@@ -421,10 +421,12 @@ async def _menu_phase(page: Page, *, home_url: str, domain: str, label: str, see
 
 
 async def capture_domain(context: BrowserContext, seed: Seed, *, label: str, settings: Settings,
-                         store: Store, deadline: float | None = None) -> tuple[list[dict], list[tuple[str, str]], dict[str, int]]:
-    """시드 도메인의 홈과 내부 링크를 순서대로 캡처. (metas, [(외부 href, 페이지 도메인)], 메뉴 클릭 집계) 를 돌려준다."""
+                         store: Store, deadline: float | None = None,
+                         sink: list[dict] | None = None) -> tuple[list[dict], list[tuple[str, str]], dict[str, int]]:
+    """시드 도메인의 홈과 내부 링크를 순서대로 캡처. (metas, [(외부 href, 페이지 도메인)], 메뉴 클릭 집계) 를 돌려준다.
+    sink 를 주면 metas 를 그 리스트에 쌓는다 — 호출자가 도중에 포기(취소)해도 이미 기록된 행을 알 수 있게 한다."""
     domain = registrable_domain(seed.url)
-    metas: list[dict] = []
+    metas: list[dict] = sink if sink is not None else []
     candidates: list[tuple[str, str]] = []
     stats = {"menu_clicks": 0, "menu_captures": 0, "skipped_blocked": 0, "deadline_hit": 0}
     queue = [seed.url]
@@ -474,13 +476,29 @@ async def capture_domain(context: BrowserContext, seed: Seed, *, label: str, set
     return metas, candidates, stats
 
 
+async def _bounded(coro, sec: float) -> tuple[bool, object]:
+    """coro 를 별도 태스크로 돌려 sec 초 안에 안 끝나면 취소를 요청하고 기다리지 않고 넘어간다. (끝났는지, 결과).
+    wait_for 는 취소된 태스크가 실제로 끝나길 기다리므로 close 가 멈추면 같이 멈춘다 — 그래서 asyncio.wait 로 직접 감시한다.
+    예외는 끝난 태스크에서 그대로 올린다."""
+    task = asyncio.ensure_future(coro)
+    try:
+        done, _ = await asyncio.wait({task}, timeout=sec)
+    except asyncio.CancelledError:
+        task.cancel()
+        raise
+    if not done:
+        task.cancel()
+        return False, None
+    return True, task.result()
+
+
 async def run_capture(settings: Settings, seeds: list[Seed], *, label: str, emit_candidates: bool = False,
                       candidates_path: Path | None = None, known_domains: frozenset[str] = frozenset(),
                       store: Store | None = None, deadline: float | None = None) -> dict:
     store = store or Store(settings.out_root, settings.salt)
     summary: dict = {s: 0 for s in STATUSES}
     summary.update({"skipped_domains": 0, "skipped_blocked": 0, "domains": 0, "candidates_added": 0, "menu_clicks": 0, "menu_captures": 0,
-                    "skipped_deadline": 0, "deadline_hit": 0})
+                    "skipped_deadline": 0, "deadline_hit": 0, "domain_timeouts": 0, "close_timeouts": 0})
     todo: list[Seed] = []
     for seed in seeds:
         if store.ok_count(label, registrable_domain(seed.url), days=settings.recapture_days) >= settings.per_domain:
@@ -500,19 +518,32 @@ async def run_capture(settings: Settings, seeds: list[Seed], *, label: str, emit
                         summary["skipped_deadline"] += 1
                         return
                     context = await new_context(pw, browser, settings)
+                    sink: list[dict] = []
                     try:
-                        metas, cands, stats = await capture_domain(context, seed, label=label, settings=settings, store=store, deadline=deadline)
+                        # 브라우저가 이미 뜬 뒤의 도메인 단위 취소다(precapture 주석의 '기동 중 취소' 와 다름). 협조적 deadline 은 await 가 돌아와야만 보이므로 소용없다.
+                        finished, res = await _bounded(capture_domain(context, seed, label=label, settings=settings, store=store, deadline=deadline, sink=sink),
+                                                       settings.domain_timeout_sec)
+                        if finished:
+                            metas, cands, stats = res
+                        else:
+                            summary["domain_timeouts"] += 1   # 포기 전에 store 에 기록된 행(sink)은 그대로 남기고 상태별 수만 반영한다
+                            metas, cands, stats = sink, [], {}
                     finally:
-                        await context.close()
+                        closed, _ = await _bounded(context.close(), settings.close_timeout_sec)
+                        if not closed:
+                            summary["close_timeouts"] += 1
                     for m in metas:
                         summary[m["status"]] += 1
                     for k, v in stats.items():
                         summary[k] += v
                     all_candidates.extend(cands)
-                    summary["domains"] += 1
+                    if finished:
+                        summary["domains"] += 1
             await asyncio.gather(*(work(s) for s in todo))
         finally:
-            await browser.close()
+            closed, _ = await _bounded(browser.close(), settings.close_timeout_sec)
+            if not closed:
+                summary["close_timeouts"] += 1
     if emit_candidates and candidates_path is not None and all_candidates:
         by_page: dict[str, list[str]] = defaultdict(list)
         for href, page_domain in all_candidates:

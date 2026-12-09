@@ -21,6 +21,10 @@ class Settings:
     concurrency: int = 3
     page_timeout_ms: int = 20_000
     idle_timeout_ms: int = 5_000
+    # 도메인 한 곳 상한(초). 최악 경로 = (도메인당 4페이지+2) × (이동 20초+대기 5초+안정화 1.5초+스크롤·캡처 약 10초+라벨 delay 5초) + 메뉴 클릭 2회 × 약 40초 ≈ 329초(페이지 약 249초 + 메뉴 80초), robots 확인(최대 10초 × 6)은 별도라 여유를 더해 420초
+    # 정상 도메인은 대개 1분 안쪽이라 걸리지 않고, 멈춘 await 만 잡는다.
+    domain_timeout_sec: float = 420.0
+    close_timeout_sec: float = 20.0   # context.close()·browser.close() 가 멈출 때 기다릴 상한(초)
     settle_ms: int = 1_500
     max_page_height: int = 15_000
     device: str = "Pixel 7"
