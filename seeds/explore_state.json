@@ -77,7 +77,7 @@
    "added_total": 19,
    "last_run": "2026-12-09",
    "origin": "auto",
-   "retired": false,
+   "retired": true,
    "runs": 3,
    "zero_streak": 0
   },
